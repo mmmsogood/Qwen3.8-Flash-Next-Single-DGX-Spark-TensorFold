@@ -87,11 +87,16 @@ FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 # the archive ships it with xgrammar's Apache-2.0 notices. TF_RELEASE is the release that matches TF_REF.
 TF_RELEASE_VERSION=1.2.7
 TF_RELEASE_AARCH64_SHA256=250b7cd3d1aa2685cbf011f501c4f10bbff44c6ccd876dc63a7a4bbf337ed01b
+# Language policy (patch 0014): KO_POLICY is a profile name (ko, en, ja, ...; Burntgogi/qwen38-fn-ko-output's 16) or empty for off.
+# With it set, the image also builds libtfq4lp.so (the tfg_ shim over the vendored q4lp DFA in native/) and start.sh builds the tables
+# under STATE_DIR/q4lp (scripts/q4lp_prepare.py, needs numpy) and mounts them; every unstructured reply then walks the profile's mask.
+KO_POLICY="${KO_POLICY:-}"
 TF_TAG="v1.2.7-${TF_REF:0:7}"
 IMAGE="${IMAGE:-tensorfold-qwen38:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
     cat patches/*.patch 2>/dev/null
+    find native -type f \( -name '*.cpp' -o -name '*.hpp' -o -name '*.py' -o -name '*.txt' \) 2>/dev/null | sort | xargs cat 2>/dev/null
     sed -n "/<<'DOCKERFILE'/,/^DOCKERFILE\$/p" scripts/prepare.sh
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE jpeg-$LIBJPEG_TURBO_VERSION-$LIBJPEG_TURBO_SHA256 webp-$LIBWEBP_VERSION-$LIBWEBP_SHA256 pdfium-$PYPDFIUM2_VERSION-$PYPDFIUM2_AARCH64_SHA256 ffmpeg-$FFMPEG_VERSION-$FFMPEG_SHA256 grammar-$TF_RELEASE_VERSION-$TF_RELEASE_AARCH64_SHA256"
   ) | sha256sum | cut -c1-12

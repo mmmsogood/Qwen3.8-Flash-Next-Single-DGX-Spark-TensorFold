@@ -1,9 +1,16 @@
 # Changelog
 
 Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0013).
+`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0014).
 
 ## Unreleased
+
+**2026-12-14: patch 0014: the language policy for unstructured replies (`KO_POLICY=<profile>`, default off).**
+The q4lp token-level DFA from Burntgogi/qwen38-fn-ko-output (Apache-2.0, vendored in `native/`) behind a `tfg_`-ABI shim
+(`libtfq4lp.so`, built in the image). With `KO_POLICY=ko`, `prepare.sh` builds `$STATE_DIR/q4lp/ko.q4lp` from the checkpoint's
+tokenizer and `start.sh` mounts it; the server reads it once and every reply without a grammar walks it from its base root, masking
+cross-script tokens (Han/Cyrl/Kana for `ko`) at every draw. Structured replies keep xgrammar unchanged. Masked replies take the
+constraint driver (the two-stage head's whole-row path), so decode is slower than unconstrained: profile before serving it in production.
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection

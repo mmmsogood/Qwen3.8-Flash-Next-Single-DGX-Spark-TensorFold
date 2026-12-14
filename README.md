@@ -39,7 +39,7 @@ is unchanged.
 ## Performance
 
 > **The sparkDash tables below are the v1.1.4 build's** (TensorFold v1.1.4 with its patches `0001` to `0017`, 2026-10-27). The recipe now builds
-> TensorFold v1.2.7 with patches `0001` to `0013` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
+> TensorFold v1.2.7 with patches `0001` to `0014` ([What the patches are](#what-the-patches-are); the A/B below ran on `0001` to `0004`); sparkDash has not been
 > re-run on it. What has been
 > measured is an A/B of the two builds with `tools/bench_streams.py` on the same Spark (2026-11-12, defaults, greedy, 256 tokens, median of 3,
 > every stream the same prompt; v1.2.7 here with its default 1,536-row passes):
@@ -534,6 +534,7 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0011` | opt-in: the DeltaNet (GDN) recurrence of prompt passes chunkwise in the WY form (`fn_gdn_wy`: 16-row chunks, bf16 tensor cores with fp32 accumulation and hi/lo operands, the triangular solve and the decays in fp32, producer and consumer warps), 2.2-2.5x the sequential kernel, about +3% to +7% prefill at 16k and 64k tokens. Not bit-exact (the layer's outputs differ from the sequential kernel by bf16 rounding flips): `TF_FLASHNEXT_GDN_WY=1` turns it on, default `0` |
 | `0012` | the next prompt chunk's n-gram file hints (`TF_FLASHNEXT_WARM_AHEAD`) run on a helper thread that the chunk's step joins when its pass is done, instead of a 120-160 ms host gap before every full chunk, +6% prefill at 16k tokens on fresh prompts. Same bits; `TF_FLASHNEXT_WARM_ASYNC=0` restores the synchronous hints |
 | `0013` | opt-in: the MoE slots in bf16 (`tf_nvfp4_tile_down_b16`, the MXFP8 shared down's bf16 launches and `fn_hc_writeback_*_b16` halve the bytes the down kernels write and the write-back reads; passes under 256 rows keep fp32 and round on read, so a row's bits do not depend on its pass). About +4% prefill. Changes the numbers: `TF_FLASHNEXT_MOE_B16=1` turns it on, default `0` |
+| `0014` | opt-in: the language policy for unstructured replies (`KO_POLICY=<profile>`, e.g. `ko`). The server mounts the q4lp DFA table (the tfg_-ABI shim `libtfq4lp.so` over Burntgogi/qwen38-fn-ko-output's policy engine, vendored in `native/`) and masks every token of a reply that carries no grammar; structured replies keep xgrammar. Masked replies take the constraint driver, so the two-stage head's whole-row path runs for them (decode is measurably slower than an unconstrained reply). Unset (default): nothing changes |
 
 The v1.1.4 build carried seventeen patches. v1.2.7 has most of the rest itself, and the recipe sets its switches for them in `scripts/config.sh`:
 
@@ -606,6 +607,10 @@ covers this repository's scripts only.
   TensorFold's own Flash Next CUDA engine (code by Ash Hart and the TensorFold contributors, under TensorFold's licenses). The list, with where each
   idea comes from, is in [`CREDITS.md`](CREDITS.md): the vision tower (0001, 0002), fp8 KV (0003; the format adapted from MiaAI-Lab's GLM recipe patch 0038)
   and the MXFP8 prompt tile (0004).
+- **Patch 0014 (the language policy) and the vendored `native/`:** the q4lp policy engine (`qwen4_policy.hpp`, the Python
+  table builder, the UCD 17.0.0 data) from [Burntgogi/qwen38-fn-ko-output](https://github.com/Burntgogi/qwen38-fn-ko-output),
+  Apache License 2.0 ([`LICENSES/Burntgogi-qwen38-fn-ko-output-Apache-2.0.txt`](LICENSES/Burntgogi-qwen38-fn-ko-output-Apache-2.0.txt),
+  [`LICENSES/qwen38-fn-ko-output-NOTICE.txt`](LICENSES/qwen38-fn-ko-output-NOTICE.txt)); the `tfg_` shim over it is MiaAI-Lab's, MIT License.
 - **Patch 0005 (video parts):** by [chai-md](https://github.com/chai-md) in
   [#90](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold/pull/90), re-based onto TensorFold v1.2.7 by MiaAI-Lab and
   MIT License like the rest of `patches/`.

@@ -1,0 +1,337 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 27e95513..b6309f4a 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -31,6 +31,7 @@ pub const Stop = struct { ctx: *anyopaque, check: *const fn (ctx: *anyopaque, em
+ 
+ pub const CallGate = @import("engine_request_controls.zig").CallGate;
+ pub const Structure = @import("engine_request_controls.zig").Structure;
++pub const LanguagePolicy = @import("engine_request_controls.zig").LanguagePolicy;
+ 
+ pub const grammar = lanes.grammar;
+ 
+@@ -73,6 +74,8 @@ pub const Request = struct {
+     /// Set only when ``Info`` says the engine enforces it.
+     call: ?CallGate = null,
+     structure: ?Structure = null,
++    /// Set only when ``structure`` is null: the masked reply walks the server's language policy (patch 0014).
++    language_policy: ?LanguagePolicy = null,
+     /// Stop a short exact cycle while the think block is open.
+     loop_guard: bool = false,
+     /// With ``loop_guard``: the reply ends where the guard fires, with no forced close and no answer after it.
+diff --git a/zig/src/core/engine_request_controls.zig b/zig/src/core/engine_request_controls.zig
+index 74b48a1e..17115e6a 100644
+--- a/zig/src/core/engine_request_controls.zig
++++ b/zig/src/core/engine_request_controls.zig
+@@ -13,6 +13,15 @@ pub const CallGate = struct {
+     think_end: ?u32 = null,
+ };
+ 
++/// An unstructured reply under the server's mounted language policy (patch 0014): the table's DFA
++/// masks every token; a request never carries both this and a ``Structure``.
++pub const LanguagePolicy = struct {
++    /// The server's policy, its table read once and shared by every reply.
++    compiler: ?*grammar.Policy = null,
++    /// With thinking on, the policy starts after this token.
++    after: ?u32 = null,
++};
++
+ /// response_format and the guided_* fields: every token keeps the reply inside this grammar.
+ pub const Structure = struct {
+     kind: enum { json, json_schema, regex, choice, grammar, structural_tag },
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index d883f1d8..11f3eca6 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -433,6 +433,14 @@ pub const LaneHost = struct {
+         return k;
+     }
+ 
++    /// A reply's language-policy walk from the server's mounted table (patch 0014).
++    pub fn policyConstraint(h: *LaneHost, pl: api.LanguagePolicy) !*lanes.grammar.Constraint {
++        const p = pl.compiler orelse return error.NoGrammarCompiler;
++        const k = try p.constrained(h.gpa, pl.after);
++        errdefer k.deinit(h.gpa);
++        return k;
++    }
++
+     pub fn firstCommitted(ptr: *anyopaque) void {
+         const job: *Job = @ptrCast(@alignCast(ptr));
+         job.host.prefilled(job, job.began);
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 1bb925b1..a6cf90e3 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -66,6 +66,10 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+             freeProposer(h, job);
+             recalls.release(job);
+             return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
++        } else if (r.language_policy) |pl| h.policyConstraint(pl) catch |e| {
++            freeProposer(h, job);
++            recalls.release(job);
++            return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's language policy could not start (q4lp)");
+         } else null,
+         .decode_spans = h.spans(r),
+         .decide = r.decide,
+diff --git a/zig/src/core/lanes/grammar.zig b/zig/src/core/lanes/grammar.zig
+index ff53422c..da1af7ef 100644
+--- a/zig/src/core/lanes/grammar.zig
++++ b/zig/src/core/lanes/grammar.zig
+@@ -195,6 +195,119 @@ pub const Matcher = struct {
+     }
+ };
+ 
++/// Patch 0014: the language policy's matcher library (Burntgogi/qwen38-fn-ko-output's q4lp DFA over
++/// this same tfg_ ABI, built as libtfq4lp), loaded once when the server mounts a profile's table.
++const policy_library = switch (builtin.os.tag) {
++    .macos => "libtfq4lp.dylib",
++    .windows => "tfq4lp.dll",
++    else => "libtfq4lp.so",
++};
++
++var policy_lib: ?Fns = null;
++var policy_failed = false;
++var policy_mutex: std.atomic.Mutex = .unlocked;
++
++/// The policy library from `dir`, then the server's ../lib, beside it, else the loader's path.
++fn loadPolicy(io: std.Io, a: Allocator, dir: ?[]const u8) ?Fns {
++    while (!policy_mutex.tryLock()) std.atomic.spinLoopHint();
++    defer policy_mutex.unlock();
++    if (policy_lib) |l| return l;
++    if (policy_failed) return null;
++    policy_failed = true;
++    const exe = std.process.executableDirPathAlloc(io, a) catch "";
++    const names = [_]?[]const u8{
++        if (dir) |d| std.fs.path.join(a, &.{ d, policy_library }) catch null else null,
++        if (dir) |d| std.fs.path.join(a, &.{ exe, "..", "lib", policy_library }) catch null else null,
++        std.fs.path.join(a, &.{ exe, "..", "lib", policy_library }) catch null,
++        std.fs.path.join(a, &.{ exe, policy_library }) catch null,
++        policy_library,
++    };
++    var dl: ?platform.DynLib = null;
++    for (names) |maybe| {
++        const name = maybe orelse continue;
++        if (platform.DynLib.open(name)) |got| {
++            dl = got;
++            break;
++        } else |_| {}
++    }
++    const opened = dl orelse return null;
++    var f: Fns = undefined;
++    const info = @typeInfo(Fns).@"struct";
++    inline for (info.field_names, info.field_types) |name, T| {
++        @field(f, name) = if (@typeInfo(T) == .optional) opened.lookup(@typeInfo(T).optional.child, "tfg_" ++ name) else opened.lookup(T, "tfg_" ++ name) orelse return null;
++    }
++    policy_failed = false;
++    policy_lib = f;
++    return f;
++}
++
++/// One profile's policy, its table read once (patch 0014): every unstructured reply walks it from its base root.
++pub const Policy = struct {
++    f: Fns,
++    g: *anyopaque,
++    words: usize,
++
++    /// `table`: the .q4lp file's path (the shim reads it); `vocab`: the logits' width. The library comes from `dir`.
++    pub fn open(io: std.Io, a: Allocator, dir: ?[]const u8, table: []const u8, vocab: u32, err: *[512]u8) !Policy {
++        const f = loadPolicy(io, a, dir) orelse return error.NoPolicyLibrary;
++        const stops = [_]i32{0}; // the table carries its own eos ids
++        err[0] = 0;
++        const c = f.open(table.ptr, table.len, @intCast(vocab), &stops, 0, err, err.len) orelse return error.GrammarSetup;
++        defer f.close(c);
++        const g = f.compile(c, 0, table.ptr, table.len, err, err.len) orelse return error.Grammar;
++        return .{ .f = f, .g = g, .words = @intCast(f.words(c)) };
++    }
++
++    pub fn free(p: *Policy) void {
++        p.f.free(p.g);
++    }
++
++    /// A fresh reply's policy walk; the matcher keeps its own accepted history (rollback rewinds it).
++    pub fn constrained(p: *const Policy, gpa: Allocator, after: ?u32) !*Constraint {
++        const m = p.f.matcher(p.g) orelse return error.Grammar;
++        errdefer p.f.matcher_free(m);
++        const out = try gpa.create(Constraint);
++        out.* = .init(.{ .ptr = m, .parallel_walk = true, .vtable = &.{
++            .accept = policyAccept,
++            .rollback = policyRollback,
++            .terminated = policyTerminated,
++            .fill = policyFill,
++            .drafts = policyDrafts,
++            .free = policyFree,
++        } }, p.words, after);
++        return out;
++    }
++};
++
++fn policyAccept(h: *anyopaque, token: u32) anyerror!bool {
++    return switch (policy_lib.?.accept(h, @intCast(token))) {
++        1 => true,
++        0 => false,
++        else => error.Grammar,
++    };
++}
++
++fn policyRollback(h: *anyopaque, n: usize) anyerror!void {
++    if (n > 0 and policy_lib.?.rollback(h, @intCast(n)) != 0) return error.Grammar;
++}
++
++fn policyTerminated(h: *anyopaque) bool {
++    return policy_lib.?.terminated(h) == 1;
++}
++
++fn policyFill(h: *anyopaque, words: []u32) anyerror!void {
++    if (policy_lib.?.fill(h, @ptrCast(words.ptr), @intCast(words.len)) != 0) return error.Grammar;
++}
++
++fn policyDrafts(h: *anyopaque, out: []u32) anyerror!usize {
++    const n = policy_lib.?.drafts(h, @ptrCast(out.ptr), @intCast(out.len));
++    return if (n < 0) error.Grammar else @intCast(n);
++}
++
++fn policyFree(h: *anyopaque) void {
++    policy_lib.?.matcher_free(h);
++}
++
+ /// A grammar matcher as the round loop drives it: xgrammar's, or a test's.
+ pub const Rules = struct {
+     ptr: *anyopaque,
+diff --git a/zig/src/native/flashnext_constraint_run.zig b/zig/src/native/flashnext_constraint_run.zig
+index 037a3af0..d9600aa6 100644
+--- a/zig/src/native/flashnext_constraint_run.zig
++++ b/zig/src/native/flashnext_constraint_run.zig
+@@ -24,7 +24,7 @@ pub fn isolatedCache(_: anytype) ?*api.prompt_cache.Store {
+ }
+ 
+ pub fn run(gpa: std.mem.Allocator, io: std.Io, target: lanes.backend.Backend, facts: lanes.Model, info: api.Info, cache: ?*api.prompt_cache.Store, id: api.Id, request: *const api.Request, hooks: Hooks) !Finished {
+-    if (request.structure == null) return error.UnconstrainedRequest;
++    if (request.structure == null and request.language_policy == null) return error.UnconstrainedRequest;
+     if (hooks.cancelled(hooks.sink.ctx)) return .{ .reason = .cancelled };
+     var cfg = try lanes.Config.init(gpa, facts, 16, 15);
+     defer cfg.deinit(gpa);
+diff --git a/zig/src/native/flashnext_host.zig b/zig/src/native/flashnext_host.zig
+index df125d4a..48fc3538 100644
+--- a/zig/src/native/flashnext_host.zig
++++ b/zig/src/native/flashnext_host.zig
+@@ -340,7 +340,7 @@ pub const Host = struct {
+     const Fin = struct { reason: api.Reason = .failed, stats: api.Stats = .{}, message: []const u8 = "" };
+ 
+     fn serve(h: *Host, job: *Job) void {
+-        if (job.request.structure != null) return @import("flashnext_constraint.zig").serve(h, job);
++        if (job.request.structure != null or job.request.language_policy != null) return @import("flashnext_constraint.zig").serve(h, job);
+         var fin: Fin = .{};
+         defer h.finish(job, fin.reason, fin.stats, fin.message); // after every defer below: they read the job and its request
+         const r = job.request;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 47384419..9ec534ef 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -39,6 +39,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TENSORFOLD_RESTORE_PREFETCH_GIB", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "a whole unsigned 64-bit GiB count (capped at 16777216)" },
+     .{ .name = "TENSORFOLD_RESTORE_PREFETCH_MS", .scope = .common, .kind = .u64, .trim = " \t", .first_digit = true, .forms = "whole unsigned 64-bit milliseconds (capped at 1099511627776)" },
+     .{ .name = "TENSORFOLD_TOOL_ID_KEY_FILE", .scope = .common, .kind = .path, .forms = "a path without control characters to a file only its owner can read, holding at least 32 key bytes" },
++    .{ .name = "TENSORFOLD_KO_POLICY", .scope = .common, .kind = .path, .trim = " ", .forms = "a language policy profile name (letters, digits, -, ., _; unset: unstructured replies stay free)" },
++    .{ .name = "TENSORFOLD_Q4LP_DIR", .scope = .common, .kind = .path, .trim = " ", .forms = "a folder holding <profile>.q4lp tables (needed when TENSORFOLD_KO_POLICY is set)" },
++    .{ .name = "TENSORFOLD_Q4LP_LIBRARY", .scope = .common, .kind = .path, .trim = " ", .forms = "a folder holding libtfq4lp (default: the server's ../lib)" },
+     .{ .name = "TF_CUDA_DEVICE", .scope = .cuda, .kind = .device, .trim = " ", .forms = "a whole GPU ordinal from 0 to 4294967295, or empty for the default" },
+     .{ .name = "TF_CUDA_SEGMENTS", .scope = .cuda, .kind = .segments, .trim = " ", .forms = "a whole number from 1 to 4, or empty for the default" },
+     .{ .name = "TF_CUDA_CARVEOUT", .scope = .cuda, .kind = .flag, .forms = "0 or 1" },
+diff --git a/zig/src/server/cli.zig b/zig/src/server/cli.zig
+index ceadd0d6..11c16491 100644
+--- a/zig/src/server/cli.zig
++++ b/zig/src/server/cli.zig
+@@ -161,7 +161,7 @@ pub const flags = [_]Flag{
+ };
+ 
+ /// The variables this binary honours as the Python engine does, then the CUDA build's or the Metal build's.
+-pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY" } ++
++pub const env = [_][]const u8{ "TENSORFOLD_API_KEY", "TENSORFOLD_NO_LIVE", "TENSORFOLD_SEED_SALT", "TENSORFOLD_REQUEST_LOG", "TENSORFOLD_TOOL_ID_KEY_FILE", "TENSORFOLD_PHASE_METRICS", "TENSORFOLD_LIBPDFIUM", "TENSORFOLD_MAX_PDF_PAGES", "TENSORFOLD_KO_POLICY", "TENSORFOLD_Q4LP_DIR", "TENSORFOLD_Q4LP_LIBRARY", "HF_HOME", "HF_HUB_CACHE", "BRAVE_SEARCH_API_KEY" } ++
+     (if (cuda_build) [_][]const u8{ "TF_CUDA_DEVICE", "TF_CUDA_SEGMENTS", "TENSORFOLD_CUDA_KERNELS", "TENSORFOLD_MEMORY_RESERVE_GIB", "TENSORFOLD_CUDA_MEMORY_LIMIT_GB", "TENSORFOLD_P2P_DIAGNOSTICS", "TENSORFOLD_P2P_PROBE" } else [_][]const u8{}) ++
+     (if (builtin.os.tag == .macos) [_][]const u8{"TF_Q27_PROFILE"} else [_][]const u8{});
+ pub const Args = struct {
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 28656e6c..0e0b210e 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -174,6 +174,10 @@ pub const Server = struct {
+     grammars: ?*api.grammar.Compiler = null,
+     grammar_problem: ?[]const u8 = null,
+     grammar_mutex: std.Io.Mutex = .init,
++    /// Patch 0014: the mounted language policy (TENSORFOLD_KO_POLICY), its table read on the first unstructured request.
++    policy: ?*api.grammar.Policy = null,
++    policy_problem: ?[]const u8 = null,
++    policy_mutex: std.Io.Mutex = .init,
+     /// The facts the learner was taught and whether the weights recall them.
+     slide: slide_graph.Graph,
+     teacher: slide_lesson.Teacher, // what every Sliding Weights lesson shares: keep prompts, the turn's end
+@@ -356,6 +360,13 @@ pub const Server = struct {
+             if (request.structure) |tool| tool.free();
+             request.structure = st;
+         }
++        // patch 0014: an unstructured reply under the mounted language policy; a structured one keeps its grammar
++        if (request.structure == null and srv.info.capability(.structures)) {
++            if (srv.policyCompiler()) |p| request.language_policy = .{
++                .compiler = p,
++                .after = if (thinking) srv.text.tokenId(srv.markers.close) else null,
++            };
++        }
+         try budgetStructure(cx, f, request);
+     }
+ 
+@@ -387,6 +398,55 @@ pub const Server = struct {
+         st.budget = true;
+     }
+ 
++    /// Patch 0014: the language policy TENSORFOLD_KO_POLICY names, read once. null when unset or broken
++    /// (unstructured replies then run free, and the problem is logged once).
++    fn policyCompiler(srv: *Server) ?*api.grammar.Policy {
++        srv.policy_mutex.lockUncancelable(srv.io);
++        defer srv.policy_mutex.unlock(srv.io);
++        if (srv.policy) |p| return p;
++        if (srv.policy_problem != null) return null;
++        const env = @import("sys").environment;
++        const profile = env.path("TENSORFOLD_KO_POLICY", env.Process.get(.{}, "TENSORFOLD_KO_POLICY")) catch {
++            srv.policy_problem = "invalid TENSORFOLD_KO_POLICY";
++            return null;
++        } orelse return null;
++        for (profile) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '.' or ch == '_')) {
++            srv.policy_problem = "TENSORFOLD_KO_POLICY is a profile name (letters, digits, -, ., _)";
++            return null;
++        };
++        const a = srv.arena.allocator();
++        const dir = env.path("TENSORFOLD_Q4LP_DIR", env.Process.get(.{}, "TENSORFOLD_Q4LP_DIR")) catch null;
++        if (dir == null) {
++            srv.policy_problem = "TENSORFOLD_KO_POLICY is set but TENSORFOLD_Q4LP_DIR is not";
++            return null;
++        }
++        const library = env.path("TENSORFOLD_Q4LP_LIBRARY", env.Process.get(.{}, "TENSORFOLD_Q4LP_LIBRARY")) catch null;
++        const table = std.fs.path.join(a, &.{ dir.?, std.fmt.allocPrint(a, "{s}.q4lp", .{profile}) catch return null }) catch {
++            srv.policy_problem = "out of memory";
++            return null;
++        };
++        srv.policy_problem = blk: {
++            const cfg_text = std.Io.Dir.cwd().readFileAlloc(srv.io, std.fs.path.join(a, &.{ srv.config.model_dir, "config.json" }) catch break :blk "out of memory", a, .limited(16 << 20)) catch
++                break :blk "the checkpoint has no config.json";
++            const cfg = switch (json.parse(a, cfg_text) catch break :blk "config.json is not JSON") {
++                .ok => |v| v,
++                .err => break :blk "config.json is not JSON",
++            };
++            const vocab = grammar.vocabSize(cfg) orelse break :blk "the language policy needs the checkpoint's config.json vocab_size";
++            var err: [512]u8 = undefined;
++            const p = a.create(api.grammar.Policy) catch break :blk "out of memory";
++            p.* = api.grammar.Policy.open(srv.io, a, library, table, vocab, &err) catch |e| break :blk switch (e) {
++                error.NoPolicyLibrary => "the language policy's library (libtfq4lp) could not be loaded; build the image with patch 0014",
++                error.OutOfMemory => "out of memory",
++                else => a.dupe(u8, std.mem.sliceTo(&err, 0)) catch "out of memory",
++            };
++            srv.policy = p;
++            log.line("language policy: {s} over {d} tokens ({s})", .{ profile, vocab, table });
++            break :blk null;
++        };
++        return srv.policy;
++    }
++
+     /// The model's grammar compiler: tokenizer.json, the text model's vocab_size, the eos ids.
+     fn grammarCompiler(srv: *Server) ?*api.grammar.Compiler {
+         srv.grammar_mutex.lockUncancelable(srv.io);

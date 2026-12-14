@@ -108,6 +108,10 @@ if [[ $REBUILD -eq 1 || "$built_hash" != "$PATCHES_HASH" ]]; then
   trap 'rm -rf -- "$ctx"' EXIT
   mkdir -p "$ctx/patches"
   compgen -G 'patches/*.patch' >/dev/null && cp -- patches/*.patch "$ctx/patches/"
+  mkdir -p "$ctx/native"
+  cp -R -- native/. "$ctx/native/"
+  mkdir -p "$ctx/LICENSES"
+  cp -- LICENSES/Burntgogi-qwen38-fn-ko-output-Apache-2.0.txt LICENSES/qwen38-fn-ko-output-NOTICE.txt "$ctx/LICENSES/"
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
   docker build ${DOCKER_BUILD_ARGS:-} "${nocache[@]}" -t "$IMAGE" --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" --build-arg TF_REF="$TF_REF" \
@@ -163,6 +167,14 @@ RUN mkdir -p /opt/tfrel && cd /tmp && \
       tensorfold-${TF_RELEASE_VERSION}-linux-aarch64/LICENSES/dlpack-Apache-2.0.txt && \
     test -s /opt/tfrel/lib/libtfgrammar.so
 
+# The language policy's matcher (patch 0014): the tfg_ shim over the vendored q4lp DFA, built once and always shipped.
+# With KO_POLICY unset the server never dlopens it; nothing else in the engine sees it.
+FROM ${BASE_IMAGE} AS q4lp
+COPY native /opt/tf-native
+RUN g++ -O3 -std=c++20 -shared -fPIC -fvisibility=hidden \
+      -I/opt/tf-native /opt/tf-native/tf_q4lp_shim.cpp -o /opt/libtfq4lp.so && \
+    test -s /opt/libtfq4lp.so
+
 FROM ${BASE_IMAGE} AS build
 ARG ZIG_VERSION
 ARG ZIG_SHA256
@@ -214,6 +226,9 @@ COPY --from=codecs /opt/codecs/pdfium/licenses /opt/tensorfold/share/doc/tensorf
 # the engine looks for libtfgrammar.so in <binary dir>/../lib, i.e. next to native/bin
 COPY --from=grammar /opt/tfrel/lib/libtfgrammar.so /opt/tensorfold/native/lib/libtfgrammar.so
 COPY --from=grammar /opt/tfrel/LICENSES /opt/tensorfold/share/doc/tensorfold/LICENSES-grammar
+COPY --from=q4lp /opt/libtfq4lp.so /opt/tensorfold/native/lib/libtfq4lp.so
+COPY --from=q4lp /opt/tf-native /opt/tensorfold/share/doc/tensorfold/src-q4lp
+COPY LICENSES/Burntgogi-qwen38-fn-ko-output-Apache-2.0.txt LICENSES/qwen38-fn-ko-output-NOTICE.txt /opt/tensorfold/share/doc/tensorfold/LICENSES-q4lp/
 RUN ln -s /opt/tensorfold/native/bin/tensorfold-native /usr/local/bin/tensorfold-native
 ARG PATCHES_HASH
 LABEL tf.patches=${PATCHES_HASH} tf.kernels=embedded
@@ -284,6 +299,19 @@ print("qwen4_exp, %s, %d tensors in %d shards" % (what, len(idx["weight_map"]), 
 snap="$dir/snapshots/$rev"
 info=$(python3 -I -c "$CHECK_PY" "$snap" 2>&1) || die "the checkpoint at $snap is not ready: $info"
 log "Checkpoint OK: $info"
+
+# Language policy (patch 0014): the DFA tables for the served profile, built in a throwaway container of the
+# image (its Python has numpy and g++); start.sh mounts STATE_DIR/q4lp read-only and names the profile.
+if [[ -n "${KO_POLICY:-}" ]]; then
+  [[ "$KO_POLICY" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "KO_POLICY is a profile name (letters, digits, -, ., _), not $KO_POLICY"
+  mkdir -p "$STATE_DIR/q4lp"
+  log "Building the language policy table ($KO_POLICY) into $STATE_DIR/q4lp"
+  docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$snap":/ckpt:ro -v "$STATE_DIR/q4lp":/out -v "$PWD":/src:ro --entrypoint sh "$IMAGE" -c \
+    'set -e; cp -R /src /work && cd /work && python3 scripts/q4lp_prepare.py /ckpt /out "$1"' sh "$KO_POLICY" ||
+    die "the language policy table could not be built (is $KO_POLICY one of the vendored profiles?)"
+  log "Language policy table: $STATE_DIR/q4lp/$KO_POLICY.q4lp"
+fi
 
 if [[ "$ABLIT" == 1 ]]; then
   warn "ABLIT=1: $ABLIT_ID is gated and its model has had safety refusals removed. Accept its terms at" \

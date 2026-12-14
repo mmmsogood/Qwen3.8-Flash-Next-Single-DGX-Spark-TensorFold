@@ -21,6 +21,8 @@
 #   setup    PREPARE (auto | 1 | 0), PULL, FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   every TENSORFOLD_* and TF_FLASHNEXT_* variable goes into the container
 #            (TENSORFOLD_API_KEY by name only). KV_DTYPE is fp8 or bf16. VISION=1 passes --vision (image and video).
+#   policy   KO_POLICY=<profile> (patch 0014) masks every unstructured reply with a language policy (ko, en, ja, ...);
+#            the tables build with PREPARE=1 ./scripts/prepare.sh and mount read-only under /policy
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
@@ -182,6 +184,12 @@ while IFS='=' read -r name _; do
   ENV_ARGS+=(-e "$name=${!name}")
 done < <(env | grep -E '^(TENSORFOLD|TF_FLASHNEXT)_[A-Z0-9_]+=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
+# patch 0014: the mounted language policy; the tables come from prepare.sh, the shim (libtfq4lp.so) from the image's native/lib.
+POLICY_ARGS=()
+if [[ -n "${KO_POLICY:-}" ]]; then
+  [[ -s "$STATE_DIR/q4lp/$KO_POLICY.q4lp" ]] || die "KO_POLICY=$KO_POLICY but $STATE_DIR/q4lp/$KO_POLICY.q4lp is missing; run PREPARE=1 ./scripts/prepare.sh"
+  POLICY_ARGS=(-e "TENSORFOLD_KO_POLICY=$KO_POLICY" -e TENSORFOLD_Q4LP_DIR=/policy -v "$STATE_DIR/q4lp":/policy:ro)
+fi
 
 step 3 "Launch: container $CONTAINER_NAME"
 # libtfvideo.so (FFmpeg, VIDEO=1) is built into the image but kept off every path the server probes for it, in libexec/tfvideo; VIDEO=1 is what puts that
@@ -192,7 +200,7 @@ log "tensorfold-native serve $MODEL_ARG --name $SERVED_NAME --host $HOST --port 
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus all --ipc=host --network host
           --ulimit memlock=-1 --ulimit stack=67108864
-          "${ENV_ARGS[@]}" "${KEY_ARGS[@]}"
+          "${ENV_ARGS[@]}" "${KEY_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"}
           -v "$HF_CACHE":/root/.cache/huggingface:ro
           -v "$KERNEL_CACHE/$KCACHE":/cache
           "$IMAGE"
